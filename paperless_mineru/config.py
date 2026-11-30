@@ -16,7 +16,7 @@ from typing import Final
 logger = logging.getLogger("paperless.parsing.mineru")
 
 API_AUTO: Final = "auto"
-API_V1: Final = "v1"  # MinerU >= 4.0: /v1/file_parse, /v1/tasks
+API_V1: Final = "v1"  # MinerU >= 4.1: /v1/tasks JSON manifest + PUT upload + result ZIP
 API_LEGACY: Final = "legacy"  # MinerU 2.x/3.x: /file_parse, /tasks
 
 _TRUE = {"1", "true", "yes", "on", "y", "t"}

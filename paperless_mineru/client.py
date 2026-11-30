@@ -6,10 +6,13 @@ Two server generations are supported:
   ``/tasks/{id}/result``, ``/file_parse``). Multipart form options such as
   ``backend``, ``parse_method`` and ``lang_list``; the result carries
   ``md_content`` and a ``middle_json`` string with line-level bboxes.
-* ``v1`` - MinerU >= 4.0 ``mineru-kit api-server`` (``/v1/health``,
-  ``/v1/tasks``, ``/v1/tasks/{id}/result``). Query options ``tier`` and
-  ``ocr_mode``; ``middle_json`` is a ``docvortex.middle`` document with
-  normalized block-level bboxes.
+* ``v1`` - MinerU >= 4.1 ``mineru-kit api-server`` Tasks contract:
+  ``POST /v1/tasks`` with a JSON manifest (``tier``, ``ocr_mode``), ``PUT``
+  of the raw bytes to the returned upload URL, polling ``GET
+  /v1/tasks/{id}`` and one ZIP per file from ``result_url``
+  (``markdown.md``, ``middle_json.json``). ``middle_json`` is a
+  ``docvortex.middle`` document with normalized block-level bboxes. The
+  4.0-only multipart/query variant is not supported (4.1 removed it).
 
 Both are driven asynchronously (submit, poll, fetch) so long documents and
 the first request after a vLLM cold start do not hit HTTP read timeouts.
@@ -17,14 +20,19 @@ the first request after a vLLM cold start do not hit HTTP read timeouts.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import logging
 import mimetypes
+import re
 import time
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -68,6 +76,43 @@ def _error_message(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}: {str(body)[:300]}"
 
 
+def _json_or_empty(response: httpx.Response) -> dict[str, Any]:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+_UNSAFE_NAME = re.compile(r"[/\\:\x00-\x1f\x7f]")
+
+
+def _safe_file_name(filename: str) -> str:
+    """Basename accepted by the V1 manifest (no path separators, colons or control chars)."""
+    name = _UNSAFE_NAME.sub("_", filename.replace("\\", "/").rsplit("/", 1)[-1]).strip()
+    return name if name not in ("", ".", "..") else "document.pdf"
+
+
+def _read_result_zip(content: bytes) -> tuple[str, dict[str, Any] | None]:
+    """Return ``markdown.md`` and the parsed ``middle_json.json`` of a V1 result ZIP."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as e:
+        raise MineruError(f"MinerU result is not a ZIP archive: {e}") from e
+    names = {n.rsplit("/", 1)[-1]: n for n in archive.namelist() if not n.endswith("/")}
+    markdown = archive.read(names["markdown.md"]).decode("utf-8") if "markdown.md" in names else ""
+    middle: dict[str, Any] | None = None
+    if "middle_json.json" in names:
+        try:
+            parsed = json.loads(archive.read(names["middle_json.json"]).decode("utf-8"))
+            middle = parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            logger.warning("MinerU returned an unparsable middle_json.json, ignoring it")
+    if not markdown and middle is None:
+        raise MineruError(f"MinerU result ZIP has neither markdown.md nor middle_json.json: {sorted(names)}")
+    return markdown, middle
+
+
 class MineruClient:
     def __init__(
         self,
@@ -94,9 +139,16 @@ class MineruClient:
             # Never follow redirects with credentials to other hosts.
             follow_redirects=False,
         )
+        self._foreign = httpx.Client(
+            timeout=httpx.Timeout(min(settings.timeout, 120.0), connect=settings.connect_timeout),
+            verify=settings.verify_ssl,
+            transport=transport,
+            follow_redirects=False,
+        )
 
     def close(self) -> None:
         self._http.close()
+        self._foreign.close()
 
     def __enter__(self) -> MineruClient:
         return self
@@ -142,7 +194,8 @@ class MineruClient:
                 if version[:2] in ("2.", "3."):
                     return API_LEGACY
             r = self._http.get("/v1/health")
-            if r.status_code == 200:
+            # 503 with an error envelope = a V1 server that is still loading its models.
+            if r.status_code == 200 or (r.status_code == 503 and "error" in _json_or_empty(r)):
                 return API_V1
             r = self._http.get("/health")
             if r.status_code == 200:
@@ -255,40 +308,73 @@ class MineruClient:
     # ------------------------------------------------------------------
 
     def _parse_v1(self, path: Path, filename: str) -> MineruResult:
+        """MinerU >= 4.1 Tasks contract: JSON manifest, PUT upload, poll, per-file ZIP."""
         deadline = self._clock() + self.settings.timeout
-        params: list[tuple[str, str]] = [
-            ("ocr_mode", self.settings.ocr_mode),
-            ("output_formats", "markdown"),
-            ("output_formats", "middle_json"),
-        ]
+        data = path.read_bytes()
+        manifest: dict[str, Any] = {
+            "files": [
+                {
+                    "file_name": _safe_file_name(filename),
+                    "bytes": len(data),
+                    "sha256sum": hashlib.sha256(data).hexdigest(),
+                },
+            ],
+            "ocr_mode": self.settings.ocr_mode,
+            "output_formats": ["default"],
+        }
         if self.settings.tier:
-            params.append(("tier", self.settings.tier))
-        r = self._post_with_retry("/v1/tasks", params=params, files=self._files(path, filename))
+            manifest["tier"] = self.settings.tier
+        r = self._post_with_retry("/v1/tasks", json=manifest)
         if r.status_code not in (200, 202):
             raise MineruError(f"MinerU task submission failed: {_error_message(r)}")
-        task_id = r.json().get("task_id")
+        body = r.json()
+        task_id = body.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             raise MineruError(f"MinerU returned no task_id: {r.text[:300]}")
         logger.debug("MinerU task %s submitted", task_id)
 
+        # No upload object means the server already holds these bytes (hash cache hit).
+        upload = ((body.get("files") or [{}])[0] or {}).get("upload")
+        if isinstance(upload, dict) and upload.get("url"):
+            self._v1_upload(task_id, upload, data)
+
         while True:
-            r = self._get_tolerant(f"/v1/tasks/{task_id}/result", deadline)
-            if r.status_code == 200:
-                return self._v1_result(r.json())
-            if r.status_code == 409:
-                body = r.json()
+            r = self._get_tolerant(f"/v1/tasks/{quote(task_id, safe='')}", deadline)
+            if r.status_code != 200:
+                raise MineruError(f"MinerU task {task_id} status failed: {_error_message(r)}")
+            body = r.json()
+            status = str(body.get("status", ""))
+            if status == "completed":
+                return self._v1_result(task_id, body)
+            if status in _V1_TERMINAL_FAIL:
                 raise MineruError(
-                    f"MinerU task {task_id} {body.get('status', 'failed')}: "
-                    f"{self._v1_file_error(body) or body.get('error') or ''}",
+                    f"MinerU task {task_id} {status}: {self._v1_file_error(body) or ''}".rstrip(": "),
                 )
-            if r.status_code != 202:
-                raise MineruError(f"MinerU task {task_id} result failed: {_error_message(r)}")
             if self._clock() >= deadline:
-                self._http.delete(f"/v1/tasks/{task_id}")
+                self._v1_cancel(task_id)
                 raise MineruError(
-                    f"MinerU task {task_id} did not finish within {self.settings.timeout:.0f}s",
+                    f"MinerU task {task_id} did not finish within "
+                    f"{self.settings.timeout:.0f}s (last status: {status or 'unknown'})",
                 )
             self._sleep(self.settings.poll_interval)
+
+    def _v1_upload(self, task_id: str, upload: dict[str, Any], data: bytes) -> None:
+        headers = {str(k): str(v) for k, v in (upload.get("headers") or {}).items()}
+        r = self._request_url(
+            "PUT",
+            str(upload["url"]),
+            content=data,
+            headers=headers,
+            timeout=httpx.Timeout(self.settings.timeout, connect=self.settings.connect_timeout),
+        )
+        if not 200 <= r.status_code < 300:
+            raise MineruError(f"MinerU upload for task {task_id} failed: {_error_message(r)}")
+
+    def _v1_cancel(self, task_id: str) -> None:
+        try:
+            self._http.post(f"/v1/tasks/{quote(task_id, safe='')}/cancel")
+        except httpx.HTTPError as e:  # best effort; the timeout error is what matters
+            logger.warning("Could not cancel MinerU task %s: %s", task_id, e)
 
     @staticmethod
     def _v1_file_error(body: dict[str, Any]) -> str | None:
@@ -296,27 +382,45 @@ class MineruClient:
             if f.get("error"):
                 err = f["error"]
                 return err.get("message") if isinstance(err, dict) else str(err)
-        return None
+        err = body.get("error")
+        if isinstance(err, dict):
+            return err.get("message")
+        return str(err) if err else None
 
-    @classmethod
-    def _v1_result(cls, body: dict[str, Any]) -> MineruResult:
+    def _v1_result(self, task_id: str, body: dict[str, Any]) -> MineruResult:
         files = body.get("files") or []
         if not files:
             raise MineruError(f"MinerU result contains no files: {str(body)[:300]}")
         f = files[0]
-        if f.get("status") != "completed":
-            raise MineruError(f"MinerU could not parse the document: {cls._v1_file_error(body)}")
-        content = f.get("content") or {}
-        middle = content.get("middle_json")
-        if isinstance(middle, str):
-            middle = json.loads(middle)
+        if f.get("status") != "completed" or not f.get("result_url"):
+            raise MineruError(f"MinerU could not parse the document: {self._v1_file_error(body)}")
+        r = self._request_url(
+            "GET",
+            str(f["result_url"]),
+            timeout=httpx.Timeout(self.settings.timeout, connect=self.settings.connect_timeout),
+        )
+        if r.status_code != 200:
+            raise MineruError(f"MinerU result download for task {task_id} failed: {_error_message(r)}")
+        markdown, middle = _read_result_zip(r.content)
+        parse = f.get("parse") or {}
         producer = ((middle or {}).get("metadata") or {}).get("producer") or {}
         return MineruResult(
-            markdown=content.get("markdown") or "",
-            middle_json=middle if isinstance(middle, dict) else None,
+            markdown=markdown,
+            middle_json=middle,
             api=API_V1,
-            server_version=producer.get("version"),
+            server_version=parse.get("parser_version") or producer.get("version"),
         )
+
+    def _request_url(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Request a server-supplied URL; send our credentials only to the configured origin."""
+        target = httpx.URL(url)
+        if not target.is_absolute_url:
+            return self._http.request(method, url, **kwargs)
+        base = self._http.base_url
+        if (target.scheme, target.host, target.port) == (base.scheme, base.host, base.port):
+            return self._http.request(method, target, **kwargs)
+        # Foreign host (e.g. object storage behind a Router): client without Authorization header.
+        return self._foreign.request(method, target, **kwargs)
 
     # ------------------------------------------------------------------
     # Transport helpers
