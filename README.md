@@ -11,7 +11,7 @@ and the archive version keep working in Paperless.
   2.x/3.x). By default they are then converted to PDF/A following `PAPERLESS_OCR_OUTPUT_TYPE`, using
   OCRmyPDF with `ocr_engine=none`, so Tesseract never runs.
 - Document content is MinerU's Markdown (headings, tables as text) or plain text.
-- Supports **MinerU 2.x/3.x** (`/tasks`, `/file_parse`) and **MinerU ≥ 4.0** (`/v1/tasks`), detected
+- Supports **MinerU 2.x/3.x** (`/tasks`, `/file_parse`) and **MinerU ≥ 4.1** (`/v1/tasks` JSON manifest + upload + result ZIP; tested with 4.2.3), detected
   automatically. Documents are submitted asynchronously and polled, so long documents and vLLM cold
   starts don't hit HTTP timeouts.
 - Configured only through `PAPERLESS_MINERU_*` environment variables. Paperless core is not forked or
@@ -102,12 +102,12 @@ template is in [`examples/docker-compose.env.example`](examples/docker-compose.e
 | --- | --- | --- |
 | `PAPERLESS_MINERU_ENDPOINT` | – | MinerU API base URL, e.g. `http://mineru:8000`. Unset → plugin inactive |
 | `PAPERLESS_MINERU_API_KEY` | – | Sent as `Authorization: Bearer …` (MinerU ≥ 4 with `--api-key`) |
-| `PAPERLESS_MINERU_API` | `auto` | `auto`, `legacy` (2.x/3.x) or `v1` (≥ 4.0) |
+| `PAPERLESS_MINERU_API` | `auto` | `auto`, `legacy` (2.x/3.x) or `v1` (≥ 4.1; the 4.0-only multipart variant is not supported) |
 | `PAPERLESS_MINERU_BACKEND` | server default | 2.x/3.x: `pipeline`, `hybrid-engine`, `vlm-engine`, … |
 | `PAPERLESS_MINERU_EFFORT` | server default | 2.x/3.x hybrid: `medium` or `high` |
 | `PAPERLESS_MINERU_LANG` | from `PAPERLESS_OCR_LANGUAGE` | 2.x/3.x pipeline OCR language (`ch` also covers EN and Latin scripts such as German) |
 | `PAPERLESS_MINERU_FORMULA_ENABLE` / `_TABLE_ENABLE` | `true` | 2.x/3.x formula/table recognition |
-| `PAPERLESS_MINERU_TIER` | server default | ≥ 4.0: `flash`, `basic`, `standard`, `advanced` |
+| `PAPERLESS_MINERU_TIER` | server default | ≥ 4.1: `flash`, `basic`, `standard`, `advanced` |
 | `PAPERLESS_MINERU_OCR_MODE` | `auto` | `auto`, `txt` or `ocr` (`parse_method` on 2.x/3.x) |
 | `PAPERLESS_MINERU_TIMEOUT` | `900` | Seconds per document (upload, queue and parse) |
 | `PAPERLESS_MINERU_CONNECT_TIMEOUT` | `10` | TCP connect timeout |
@@ -162,7 +162,7 @@ action matches the document.
 ## Limitations
 
 - **Text placement precision.** MinerU 2.x/3.x returns line-level boxes, so search highlights land on
-  the exact line. MinerU ≥ 4.0 returns block-level boxes only. There the text is wrapped evenly inside
+  the exact line. MinerU ≥ 4.1 returns block-level boxes only. There the text is wrapped evenly inside
   each block, so search works but highlights are approximate. The same wrapping applies to legacy
   "lines" too narrow for their text (MinerU 3.x `hybrid-engine` sometimes returns a whole paragraph as
   one line), so text extractors keep the word gaps.
